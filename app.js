@@ -547,6 +547,19 @@
             }
         }
 
+
+        function userLogout() {
+            appState.loggedInUserId = null;
+            appState.currentRole = 'customer';
+            appState.selectedChatPartnerId = null;
+            appState.selectedStoreId = null;
+            appState.pendingCheckoutOrderId = null;
+            localStorage.removeItem('buymethings_logged_user_id');
+            persistSessionLocally();
+            navigateTo('login');
+            showToast('ออกจากระบบเรียบร้อยแล้ว', 'info');
+        }
+
         function handleFormLogin(e) {
             e.preventDefault();
             const identifier = document.getElementById('login-identifier').value.trim().toLowerCase();
@@ -1067,11 +1080,14 @@
             if (el) el.textContent = formatCurrency(p + f);
         }
 
-        function sendChatMessage(e) {
+        let isSendingChat = false;
+        let lastChatSentAt = 0;
+
+        async function sendChatMessage(e) {
             e.preventDefault();
             const input = document.getElementById('chat-input');
             const text = input.value.trim();
-            if (!text) return;
+            if (!text || isSendingChat) return;
 
             const user = getActiveUser();
             if (!user) {
@@ -1079,26 +1095,65 @@
                 return;
             }
             if (!appState.selectedChatPartnerId) {
-                showToast('กรุณาเลือกโพสต์ร้านค้าหรือคู่สนทนาจากหน้าร้านรับฝากก่อนส่งข้อความ', 'info');
-                return;
+                const fallbackMsg = [...appState.chatMessages].reverse().find(m =>
+                    (m.senderId === user.user_id && m.recipientId) || (m.recipientId === user.user_id && m.senderId)
+                );
+                if (fallbackMsg) {
+                    appState.selectedChatPartnerId = fallbackMsg.senderId === user.user_id ? fallbackMsg.recipientId : fallbackMsg.senderId;
+                } else {
+                    showToast('กรุณาเลือกโพสต์ร้านค้าหรือคู่สนทนาจากหน้าร้านรับฝากก่อนส่งข้อความ', 'info');
+                    return;
+                }
             }
 
+            isSendingChat = true;
+            lastChatSentAt = Date.now();
             const now = new Date();
             const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+            const msgId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-            appState.chatMessages.push({
-                id: 'msg-' + Date.now(),
+            const newMsgObj = {
+                id: msgId,
                 sender: user.role,
                 senderId: user.user_id,
                 recipientId: appState.selectedChatPartnerId,
                 senderName: user.name,
                 text,
                 time: timeStr
-            });
+            };
 
+            appState.chatMessages.push(newMsgObj);
             input.value = '';
+            persistSessionLocally();
             renderChat();
-            pushAllToSupabase(true);
+
+            try {
+                if (supabaseConfig.url && supabaseConfig.key) {
+                    const userIds = new Set(appState.users.map(u => u.user_id));
+                    const fkUser = id => (id && userIds.has(id)) ? id : null;
+                    await sbUpsert('safehiew_messages', [{
+                        id: newMsgObj.id,
+                        sender: newMsgObj.sender || 'customer',
+                        sender_id: fkUser(newMsgObj.senderId),
+                        recipient_id: fkUser(newMsgObj.recipientId),
+                        sender_name: newMsgObj.senderName || '',
+                        text: newMsgObj.text || null,
+                        order_id: null,
+                        store_name: null,
+                        items: null,
+                        product_amount: null,
+                        fee_amount: null,
+                        total_amount: null,
+                        time: newMsgObj.time || ''
+                    }]);
+                }
+            } catch (err) {
+                console.error('บันทึกข้อความลง Supabase ไม่สำเร็จ:', err);
+            } finally {
+                isSendingChat = false;
+                persistSessionLocally();
+                renderChat();
+            }
         }
 
         async function createOrderBill(e) {
@@ -1174,9 +1229,136 @@
             showToast(`สร้างบิล ${orderId} เรียบร้อยแล้ว! คลิกชำระเงินในแชทได้เลย`, 'success');
         }
 
+
+        function selectChatPartner(partnerId) {
+            appState.selectedChatPartnerId = partnerId;
+            renderChat();
+        }
+
+        function renderChatHistorySidebar() {
+            const activeUser = getActiveUser();
+            if (!activeUser) return;
+
+            // ค้นหาการ์ด "ประวัติแชท" ด้านซ้ายของหน้าแชทแบบอัตโนมัติ (รองรับทุกชื่อ id ใน index.html)
+            const chatPage = document.getElementById('page-chat');
+            if (!chatPage) return;
+
+            let sidebarCard = null;
+            let countBadge = null;
+
+            const allEls = chatPage.querySelectorAll('div, aside, section');
+            for (const el of allEls) {
+                const txt = el.textContent || '';
+                if (txt.includes('ประวัติแชท') && txt.includes('ห้อง') && el.classList.contains('bg-white')) {
+                    sidebarCard = el;
+                    break;
+                }
+            }
+            if (!sidebarCard) return;
+
+            // หา badge ตัวเลข "0 ห้อง"
+            const spans = sidebarCard.querySelectorAll('span');
+            for (const sp of spans) {
+                if ((sp.textContent || '').includes('ห้อง')) {
+                    countBadge = sp;
+                    break;
+                }
+            }
+
+            // หาหรือสร้าง container รายการห้องแชทใต้ส่วนหัวของ sidebarCard
+            let listContainer = document.getElementById('chat-history-list');
+            if (!listContainer) {
+                // เช็คว่ามี container ว่างอยู่ใต้ header ของ sidebarCard หรือไม่
+                const children = Array.from(sidebarCard.children);
+                if (children.length >= 2) {
+                    listContainer = children[1];
+                    listContainer.id = 'chat-history-list';
+                } else {
+                    listContainer = document.createElement('div');
+                    listContainer.id = 'chat-history-list';
+                    listContainer.className = 'mt-3 space-y-2 overflow-y-auto max-h-[520px]';
+                    sidebarCard.appendChild(listContainer);
+                }
+            }
+
+            // รวบรวมรายชื่อคู่สนทนาทั้งหมดที่เคยคุยหรือมีบิลร่วมกัน + คู่สนทนาที่กำลังเลือกอยู่
+            const threadMap = new Map();
+
+            appState.chatMessages.forEach(m => {
+                if (!m.senderId && !m.recipientId) return;
+                let partnerId = null;
+                if (m.senderId === activeUser.user_id && m.recipientId) {
+                    partnerId = m.recipientId;
+                } else if (m.recipientId === activeUser.user_id && m.senderId) {
+                    partnerId = m.senderId;
+                }
+                if (!partnerId || partnerId === activeUser.user_id) return;
+
+                const previewText = m.sender === 'bill'
+                    ? `🧾 บิลฝากซื้อ: ${m.storeName || m.orderId || ''}`
+                    : (m.text || '');
+
+                threadMap.set(partnerId, {
+                    partnerId,
+                    lastText: previewText,
+                    lastTime: m.time || '',
+                    fallbackName: m.senderId === partnerId ? (m.senderName || '') : ''
+                });
+            });
+
+            // ถ้ากำลังเปิดคุยกับใครอยู่แต่ยังไม่มีข้อความ ให้แสดงห้องนั้นในประวัติด้วย
+            if (appState.selectedChatPartnerId && appState.selectedChatPartnerId !== activeUser.user_id && !threadMap.has(appState.selectedChatPartnerId)) {
+                threadMap.set(appState.selectedChatPartnerId, {
+                    partnerId: appState.selectedChatPartnerId,
+                    lastText: 'เริ่มการสนทนาใหม่...',
+                    lastTime: 'ตอนนี้',
+                    fallbackName: ''
+                });
+            }
+
+            const threads = Array.from(threadMap.values()).reverse();
+            if (countBadge) {
+                countBadge.textContent = `${threads.length} ห้อง`;
+            }
+
+            if (threads.length === 0) {
+                listContainer.innerHTML = `
+                    <div class="text-center py-8 px-3">
+                        <p class="text-xs text-slate-400">ยังไม่มีประวัติการสนทนา</p>
+                        <p class="text-[11px] text-slate-400 mt-1">เลือกโพสต์จากหน้าร้านรับฝากเพื่อเริ่มแชท</p>
+                    </div>
+                `;
+                return;
+            }
+
+            listContainer.innerHTML = threads.map(t => {
+                const pUser = appState.users.find(u => u.user_id === t.partnerId);
+                const pName = pUser ? pUser.name : (t.fallbackName || t.partnerId);
+                const pAvatar = pUser && pUser.avatar ? pUser.avatar : AVATARS.may;
+                const pRole = pUser ? (pUser.role === 'shopper' ? 'ผู้รับฝากหิ้ว' : 'ผู้ฝากซื้อ') : 'คู่สนทนา';
+                const isSelected = appState.selectedChatPartnerId === t.partnerId;
+
+                return `
+                    <button type="button" onclick="selectChatPartner('${t.partnerId}')"
+                        class="w-full p-3 rounded-2xl border text-left transition flex items-center gap-3 ${isSelected ? 'bg-indigo-50 border-indigo-300 shadow-2xs' : 'bg-white hover:bg-slate-50 border-slate-100'}">
+                        <img src="${pAvatar}" alt="${pName}" class="w-10 h-10 rounded-full object-cover border border-slate-200 shrink-0">
+                        <div class="min-w-0 flex-1">
+                            <div class="flex items-center justify-between gap-1">
+                                <p class="text-xs font-bold text-slate-900 truncate">${pName}</p>
+                                <span class="text-[10px] text-slate-400 shrink-0">${t.lastTime}</span>
+                            </div>
+                            <span class="inline-block text-[10px] font-semibold text-indigo-600 mb-0.5">${pRole}</span>
+                            <p class="text-[11px] text-slate-500 truncate">${t.lastText}</p>
+                        </div>
+                    </button>
+                `;
+            }).join('');
+        }
+
         function renderChat() {
             const box = document.getElementById('chat-messages');
             if (!box) return;
+            renderChatHistorySidebar();
 
             const activeUser = getActiveUser();
             if (!activeUser) {
@@ -1195,6 +1377,7 @@
                 }
             }
 
+            renderChatHistorySidebar();
             const partnerId = appState.selectedChatPartnerId;
             const partnerUser = appState.users.find(u => u.user_id === partnerId);
             if (partnerUser) {
@@ -1271,7 +1454,12 @@
                 `;
             }).join('');
 
-            box.scrollTop = box.scrollHeight;
+            requestAnimationFrame(() => {
+                box.scrollTop = box.scrollHeight;
+            });
+            setTimeout(() => {
+                box.scrollTop = box.scrollHeight;
+            }, 60);
             lucide.createIcons();
         }
 
@@ -1861,6 +2049,22 @@
                             <button onclick="navigateTo('storefront')" class="px-3 py-1.5 rounded-xl bg-indigo-50 text-indigo-700 text-xs font-bold shrink-0">ดูโพสต์</button>
                         </div>
                     `).join('');
+                }
+            }
+
+            const profilePage = document.getElementById('page-profile');
+            if (profilePage && user.role !== 'admin') {
+                let profileLogoutBtn = document.getElementById('profile-user-logout-btn');
+                if (!profileLogoutBtn) {
+                    const wrap = document.createElement('div');
+                    wrap.className = 'mt-6 flex justify-end';
+                    wrap.innerHTML = `
+                        <button id="profile-user-logout-btn" type="button" onclick="userLogout()"
+                            class="px-5 py-2.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-bold shadow-xs inline-flex items-center gap-2 transition">
+                            <i data-lucide="log-out" class="w-4 h-4"></i> ออกจากระบบบัญชีนี้ (Log Out)
+                        </button>
+                    `;
+                    profilePage.appendChild(wrap);
                 }
             }
 
@@ -2725,6 +2929,9 @@ async function aiAsk(promptText) {
         }
 
         async function pullFromSupabase(silent = false) {
+            if (silent && (isSendingChat || (Date.now() - lastChatSentAt < 2500))) {
+                return;
+            }
             if (!supabaseConfig.url || !supabaseConfig.key) {
                 if (!silent) showToast('ยังไม่ได้เชื่อมต่อ Supabase Cloud (ตั้งค่าได้ที่หน้าแอดมิน)', 'info');
                 return;
@@ -2826,8 +3033,8 @@ async function aiAsk(promptText) {
                 }
                 if (msgRes.ok) {
                     const msgs = await msgRes.json();
-                    if (Array.isArray(msgs) && msgs.length > 0) {
-                        appState.chatMessages = msgs.map(m => ({
+                    if (Array.isArray(msgs)) {
+                        const cloudMapped = msgs.map(m => ({
                             id: m.id,
                             sender: m.sender || 'customer',
                             senderId: m.sender_id || undefined,
@@ -2842,6 +3049,16 @@ async function aiAsk(promptText) {
                             totalAmount: m.total_amount != null ? Number(m.total_amount) : undefined,
                             time: m.time || ''
                         }));
+
+                        const cloudIds = new Set(cloudMapped.map(m => m.id));
+                        const localUnsynced = (appState.chatMessages || []).filter(m => !cloudIds.has(m.id));
+                        const merged = [...cloudMapped, ...localUnsynced];
+                        if (merged.length > 0) {
+                            appState.chatMessages = merged;
+                        }
+                        if (localUnsynced.length > 0 && !isSendingChat) {
+                            pushAllToSupabase(true);
+                        }
                     }
                 }
 
@@ -2895,11 +3112,28 @@ async function aiAsk(promptText) {
             const quickPay = document.getElementById('quick-pay-btn');
 
             if (pill) {
-                if (user) {
-                    const roleTxt = user.role === 'shopper' ? 'ผู้รับฝากหิ้ว' : user.role === 'admin' ? 'แอดมิน' : 'ผู้ฝากซื้อ';
+                let topUserLogoutBtn = document.getElementById('user-logout-top-btn');
+                if (user && user.role !== 'admin') {
+                    const roleTxt = user.role === 'shopper' ? 'ผู้รับฝากหิ้ว' : 'ผู้ฝากซื้อ';
                     pill.innerHTML = `<img src="${user.avatar || AVATARS.ploy}" class="w-4 h-4 rounded-full object-cover"> <span>${user.name} (${roleTxt})</span> <span class="text-indigo-600 underline ml-1">โปรไฟล์</span>`;
+                    if (!topUserLogoutBtn && pill.parentElement) {
+                        topUserLogoutBtn = document.createElement('button');
+                        topUserLogoutBtn.id = 'user-logout-top-btn';
+                        topUserLogoutBtn.type = 'button';
+                        topUserLogoutBtn.onclick = userLogout;
+                        topUserLogoutBtn.className = 'px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-xs font-bold inline-flex items-center gap-1.5 transition';
+                        topUserLogoutBtn.innerHTML = `<i data-lucide="log-out" class="w-3.5 h-3.5"></i> ออกจากระบบ`;
+                        pill.parentElement.appendChild(topUserLogoutBtn);
+                    } else if (topUserLogoutBtn) {
+                        topUserLogoutBtn.classList.remove('hidden');
+                        topUserLogoutBtn.classList.add('inline-flex');
+                    }
+                } else if (user && user.role === 'admin') {
+                    pill.innerHTML = `<img src="${user.avatar || AVATARS.admin}" class="w-4 h-4 rounded-full object-cover"> <span>${user.name} (แอดมิน)</span> <span class="text-indigo-600 underline ml-1">โปรไฟล์</span>`;
+                    if (topUserLogoutBtn) topUserLogoutBtn.classList.add('hidden');
                 } else {
                     pill.innerHTML = `<i data-lucide="user-x" class="w-3.5 h-3.5 text-amber-600"></i> <span>สถานะ: ยังไม่เข้าสู่ระบบ</span> <span class="text-indigo-600 underline ml-1">สมัครสมาชิก / ล็อกอิน</span>`;
+                    if (topUserLogoutBtn) topUserLogoutBtn.classList.add('hidden');
                 }
             }
 
@@ -3084,4 +3318,10 @@ async function aiAsk(promptText) {
     } else {
         navigateTo('login');
     }
+
+    setInterval(() => {
+        if (appState.currentPage === 'chat' && supabaseConfig.url && supabaseConfig.key && !isSendingChat) {
+            pullFromSupabase(true);
+        }
+    }, 5000);
 });
